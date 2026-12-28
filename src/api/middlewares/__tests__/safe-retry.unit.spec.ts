@@ -1,7 +1,8 @@
 import { EventEmitter } from "events"
 import { safeRetry } from "../safe-retry"
+import covered from "../../middlewares"
 
-type Row = { fingerprint: string; claim: string; status: number | null; content_type: string | null; body: string | null }
+type Row = { fingerprint: string; claim: string; status: number | null; content_type: string | null; body: string | null; silent?: boolean }
 
 /** The service without its database: same answers, kept in a Map. */
 const fakeRecords = () => {
@@ -20,9 +21,16 @@ const fakeRecords = () => {
       if (row.fingerprint !== fingerprint) {
         return { state: "different_body" }
       }
-      return row.status === null ? { state: this.silent ? "unknown" : "running" } : { state: "done", ...row }
+      return row.status === null ? { state: this.silent || row.silent ? "unknown" : "running" } : { state: "done", ...row }
+    },
+    failing: undefined as Error | undefined, // the database refuses to save
+    async giveUp(id: string) {
+      rows.get(id)!.silent = true
     },
     async finish(id: string, _claim: string, answer: Partial<Row>) {
+      if (this.failing) {
+        throw this.failing
+      }
       Object.assign(rows.get(id)!, answer)
     },
     async release(id: string) {
@@ -34,6 +42,7 @@ const fakeRecords = () => {
 const setup = (options?: Parameters<typeof safeRetry>[0]) => {
   const records = fakeRecords()
   const middleware = safeRetry(options)
+  const logged: string[] = []
   let runs = 0
 
   /** Sends one request; `handler` answers it unless the middleware does. */
@@ -41,9 +50,9 @@ const setup = (options?: Parameters<typeof safeRetry>[0]) => {
     body: unknown,
     headers: Record<string, string> = {},
     handler: (res: any, req: any) => void = (res) => res.json({ run: runs }),
-    { method = "POST", url = "/checkout_sessions" } = {}
+    { method = "POST", url = "/checkout_sessions", actor = undefined as string | undefined } = {}
   ) => {
-    const sent: { status?: number; body?: any; headers: Record<string, string> } = { headers: {} }
+    const sent: { status?: number; body?: any; raw?: string; headers: Record<string, string> } = { headers: {} }
     const res: any = new EventEmitter()
     res.statusCode = 200
     res.set = (k: string, v: string) => ((sent.headers[k.toLowerCase()] = v), res)
@@ -56,10 +65,19 @@ const setup = (options?: Parameters<typeof safeRetry>[0]) => {
       return res
     }
     res.json = (o: unknown) => res.send(JSON.stringify(o))
+    // what Node itself offers: a route can answer through these and never touch res.send
+    res.write = () => true
+    res.end = (b?: string) => {
+      sent.status = res.statusCode
+      sent.raw = b
+      res.emit("finish")
+      return res
+    }
     const req: any = {
       method, body, originalUrl: url,
+      auth_context: actor ? { actor_id: actor } : undefined,
       get: (k: string) => headers[k.toLowerCase()],
-      scope: { resolve: (name: string) => (name === "safeRetry" ? records : { error: () => undefined }) },
+      scope: { resolve: (name: string) => (name === "safeRetry" ? records : { error: (line: string) => logged.push(line) }) },
     }
     await middleware(req, res, () => {
       runs++
@@ -68,7 +86,7 @@ const setup = (options?: Parameters<typeof safeRetry>[0]) => {
     await new Promise(setImmediate)
     return sent
   }
-  return { call, records, runs: () => runs }
+  return { call, records, logged, runs: () => runs }
 }
 
 describe("safeRetry", () => {
@@ -185,6 +203,65 @@ describe("safeRetry", () => {
     await call({ a: 1 }, { ...key, authorization: "Bearer one" }, undefined, { url: "/checkout_sessions/cart_1" })
 
     expect(runs()).toBe(3)
+  })
+
+  it("knows a customer by who they are, not by the token they carry", async () => {
+    const { call, runs } = setup()
+    const first = await call({ a: 1 }, { ...key, authorization: "Bearer token-before-refresh" }, undefined, { actor: "cus_1" })
+    const refreshed = await call({ a: 1 }, { ...key, authorization: "Bearer token-after-refresh" }, undefined, { actor: "cus_1" })
+    const cookie = await call({ a: 1 }, key, undefined, { actor: "cus_1" })
+    const someoneElse = await call({ a: 1 }, { ...key, authorization: "Bearer token-before-refresh" }, undefined, { actor: "cus_2" })
+
+    expect(refreshed.headers["idempotent-replayed"]).toBe("true")
+    expect(cookie.body).toEqual(first.body)
+    expect(someoneElse.headers["idempotent-replayed"]).toBeUndefined()
+    expect(runs()).toBe(2)
+  })
+
+  it.each(["", "   "])("refuses an empty key (%j) instead of running unprotected", async (empty) => {
+    const { call, runs } = setup()
+    const first = await call({ a: 1 }, { "idempotency-key": empty })
+
+    expect(first.status).toBe(400)
+    expect(first.body.code).toBe("invalid_idempotency_key")
+    expect(runs()).toBe(0)
+  })
+
+  it.each([
+    ["res.end(text)", (res: any) => res.status(201).end('{"order":1}')],
+    ["a stream", (res: any) => (res.write("data: 1\n\n"), res.end())],
+  ])("doesn't replay an empty answer when the first one went out through %s", async (_, handler) => {
+    const { call, runs } = setup()
+    const first = await call({ a: 1 }, key, handler)
+    const second = await call({ a: 1 }, key, handler)
+
+    expect(first.status).toBe(first.raw ? 201 : 200)
+    expect(second.status).toBe(409)
+    expect(second.body.code).toBe("idempotency_outcome_unknown")
+    expect(runs()).toBe(1)
+  })
+
+  it("runs such a route again when told to", async () => {
+    const { call, records, runs } = setup({ rerunWhenUnsure: true })
+    await call({ a: 1 }, key, (res) => res.end("text"))
+
+    expect([...records.rows.values()][0].silent).toBe(true) // the real claim() takes a silent row over
+    expect(runs()).toBe(1)
+  })
+
+  it("keeps the answer out of the log when it can't be saved", async () => {
+    const { call, records, logged } = setup()
+    records.failing = new Error(`update retry_record set body = '{"email":"ann@example.com"}' where id = 'x' - connection refused`)
+    const first = await call({ a: 1 }, key, (res) => res.json({ email: "ann@example.com" }))
+
+    expect(first.status).toBe(200)
+    expect(logged).toEqual(["safe-retry could not save the answer: connection refused"])
+  })
+
+  it("covers what happens to a cart and the start of a payment, not the making of a cart", () => {
+    const matchers = (covered.routes ?? []).map((route) => route.matcher)
+
+    expect(matchers).toEqual(["/store/carts/*", "/store/payment-collections/*"])
   })
 
   it("runs once when the same route is covered twice", async () => {

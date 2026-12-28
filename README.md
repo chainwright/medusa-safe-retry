@@ -23,7 +23,7 @@ Medusa already protects the payment itself. In every run there was one order and
 ## Add it
 
 ```bash
-npm install https://github.com/chainwright/medusa-safe-retry/releases/download/v0.1.0/medusa-safe-retry-0.1.0.tgz
+npm install https://github.com/chainwright/medusa-safe-retry/releases/download/v0.2.0/medusa-safe-retry-0.2.0.tgz
 ```
 
 Register the plugin in `medusa-config.ts`:
@@ -32,7 +32,7 @@ Register the plugin in `medusa-config.ts`:
 plugins: [{ resolve: "medusa-safe-retry", options: {} }]
 ```
 
-Run `npx medusa db:migrate`. Every `POST` under `/store/carts` now understands the header, so send a fresh UUID with every new action:
+Run `npx medusa db:migrate`. Every `POST` on a cart (`/store/carts/:id/…`) now understands the header, and so does the one that starts the payment (`/store/payment-collections/:id/payment-sessions`). Send a fresh UUID with every new action:
 
 ```ts
 const key = crypto.randomUUID() // once per tap, not once per attempt
@@ -41,7 +41,11 @@ await sdk.client.fetch(`/store/carts/${id}/line-items`, {
 })
 ```
 
-Requests without a key work as before. If you've set `corsOptions.allowedHeaders`, add `Idempotency-Key` to it.
+Requests without a key work as before. An empty key gets `400 invalid_idempotency_key`.
+
+If you've set `corsOptions.allowedHeaders`, add `Idempotency-Key` to it. A storefront on another origin can't see `Idempotent-Replayed` or `Retry-After` until they are in `corsOptions.exposedHeaders`.
+
+Creating a cart (`POST /store/carts`) isn't covered, see [who is asking](#who-is-asking).
 
 Tested in clean shops on Medusa 2.18.0 and 2.25.6.
 
@@ -52,6 +56,12 @@ Import the middleware and put it on any `POST` route in your own `src/api/middle
 ```ts
 import { safeRetry } from "medusa-safe-retry/api/middlewares/safe-retry"
 ```
+
+Three things to check on a route of your own:
+
+- The answer is kept when it goes out through `res.json` or `res.send` as text. One sent with `res.end`, as a stream or as a Buffer isn't, and a repeat gets `409 idempotency_outcome_unknown` instead of a made-up answer.
+- A different body under the same key is only noticed for bodies Medusa parses: JSON, text and forms.
+- A `409`, `425` or `429` lets the key run again, so the route has to send them before it changes anything. Medusa's cart routes do.
 
 ### Agentic checkout
 
@@ -85,7 +95,13 @@ So a key never runs twice. After a `5xx` or a `408`, a repeat gets the same erro
 
 It shows the cart as it was after that request. If something else was added since, it won't be in there, so read the cart again after a retry instead of showing the replayed one.
 
-A repeat brings back the status and the body, not the cookies.
+A repeat brings back the status and the body, not the cookies or other headers such as `Location`.
+
+### Who is asking
+
+A key belongs to one caller on one address. The caller is the customer or user Medusa has signed in, whichever token or cookie they came with. If Medusa names nobody, it's the `Authorization` header. The publishable key counts too.
+
+A guest has none of that. When the address contains a cart id, the id tells guests apart. `POST /store/carts` has no id, so two guests who happened to send the same key would end up in the same cart, and a client that uses a fixed key like `create-cart` would do that to every guest for a day. So it isn't covered. If an answer gets lost there, you have a spare empty cart. The same goes for any route of your own that all guests share.
 
 ## Check it yourself
 

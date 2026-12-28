@@ -69,6 +69,15 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
     await ctx.manager.execute(`delete from retry_record where id = ? and claim = ? and status is null`, [id, claim])
   }
 
+  /** The attempt ran but left no answer to keep. Its row counts as silent from now on: "unknown", or run again with `rerunWhenUnsure`. */
+  @InjectManager()
+  async giveUp(id: string, claim: string, @MedusaContext() ctx: any = {}) {
+    await ctx.manager.execute(
+      `update retry_record set claimed_at = to_timestamp(0), updated_at = now() where id = ? and claim = ? and status is null`,
+      [id, claim]
+    )
+  }
+
   @InjectManager()
   async forgetExpired(@MedusaContext() ctx: any = {}) {
     await ctx.manager.execute(`delete from retry_record where expires_at < now()`)
