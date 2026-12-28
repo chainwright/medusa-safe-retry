@@ -40,7 +40,7 @@ const setup = (options?: Parameters<typeof safeRetry>[0]) => {
   const call = async (
     body: unknown,
     headers: Record<string, string> = {},
-    handler: (res: any) => void = (res) => res.json({ run: runs }),
+    handler: (res: any, req: any) => void = (res) => res.json({ run: runs }),
     { method = "POST", url = "/checkout_sessions" } = {}
   ) => {
     const sent: { status?: number; body?: any; headers: Record<string, string> } = { headers: {} }
@@ -63,7 +63,7 @@ const setup = (options?: Parameters<typeof safeRetry>[0]) => {
     }
     await middleware(req, res, () => {
       runs++
-      handler(res)
+      handler(res, req)
     })
     await new Promise(setImmediate)
     return sent
@@ -185,6 +185,18 @@ describe("safeRetry", () => {
     await call({ a: 1 }, { ...key, authorization: "Bearer one" }, undefined, { url: "/checkout_sessions/cart_1" })
 
     expect(runs()).toBe(3)
+  })
+
+  it("runs once when the same route is covered twice", async () => {
+    const { call, runs } = setup()
+    const inner = safeRetry()
+    const covered = (res: any, req: any) => inner(req, res, () => res.json({ ok: true }))
+    const first = await call({ a: 1 }, key, covered)
+    const second = await call({ a: 1 }, key, covered)
+
+    expect([first.status, second.status]).toEqual([200, 200])
+    expect(second.headers["idempotent-replayed"]).toBe("true")
+    expect(runs()).toBe(1)
   })
 
   it("leaves other methods alone", async () => {

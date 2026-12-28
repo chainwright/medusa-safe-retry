@@ -19,6 +19,9 @@ type Options = {
   rerunWhenUnsure?: boolean
 }
 
+// Set on a request that is already covered. A second safeRetry on the same route would take the first one for a repeat.
+const COVERED = Symbol.for("medusa-safe-retry")
+
 const hash = (value: string) => createHash("sha256").update(value).digest("hex")
 
 // Key order doesn't matter, array order does, and null is not the same as a missing field.
@@ -49,7 +52,7 @@ export function safeRetry({
   const runsAgain = (status: number) => refused(status) || (rerunWhenUnsure && unsure(status))
 
   return async (req: MedusaRequest, res: MedusaResponse, next: MedusaNextFunction) => {
-    if (req.method !== "POST") {
+    if (req.method !== "POST" || (req as any)[COVERED]) {
       return next()
     }
     const refuse = (status: number, code: string, message: string) =>
@@ -61,6 +64,7 @@ export function safeRetry({
         ? refuse(400, "idempotency_key_required", "Idempotency-Key header is required on all POST requests")
         : next()
     }
+    ;(req as any)[COVERED] = true
     res.set("Idempotency-Key", key)
     if (key.length > 255) {
       return refuse(400, "invalid_idempotency_key", "Idempotency-Key can have at most 255 characters")

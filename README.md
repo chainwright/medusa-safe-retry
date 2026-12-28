@@ -22,26 +22,17 @@ Medusa already protects the payment itself. In every run there was one order and
 
 ## Add it
 
-Copy `src/modules/safe-retry`, `src/api/middlewares/safe-retry.ts` and `src/jobs/forget-old-retries.ts` into your project. Register the module in `medusa-config.ts`:
-
-```ts
-modules: [{ resolve: "./src/modules/safe-retry" }]
+```bash
+npm install https://github.com/chainwright/medusa-safe-retry/releases/download/v0.1.0/medusa-safe-retry-0.1.0.tgz
 ```
 
-Then say which routes should use it, in `src/api/middlewares.ts`:
+Register the plugin in `medusa-config.ts`:
 
 ```ts
-import { defineMiddlewares } from "@medusajs/framework/http"
-import { safeRetry } from "./middlewares/safe-retry"
-
-export default defineMiddlewares({
-  routes: [
-    { matcher: "/store/carts*", method: ["POST"], middlewares: [safeRetry()] },
-  ],
-})
+plugins: [{ resolve: "medusa-safe-retry", options: {} }]
 ```
 
-Run `npx medusa db:migrate`, and send a fresh UUID with every new action:
+Run `npx medusa db:migrate`. Every `POST` under `/store/carts` now understands the header, so send a fresh UUID with every new action:
 
 ```ts
 const key = crypto.randomUUID() // once per tap, not once per attempt
@@ -51,6 +42,16 @@ await sdk.client.fetch(`/store/carts/${id}/line-items`, {
 ```
 
 Requests without a key work as before. If you've set `corsOptions.allowedHeaders`, add `Idempotency-Key` to it.
+
+Tested in clean shops on Medusa 2.18.0 and 2.25.6.
+
+### Other routes
+
+Import the middleware and put it on any `POST` route in your own `src/api/middlewares.ts`:
+
+```ts
+import { safeRetry } from "medusa-safe-retry/api/middlewares/safe-retry"
+```
 
 ### Agentic checkout
 
