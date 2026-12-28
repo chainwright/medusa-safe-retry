@@ -9,6 +9,7 @@ const fakeRecords = () => {
   let n = 0
   return {
     rows,
+    silent: false, // the first attempt has been quiet for longer than the lease
     async claim({ id, fingerprint }: { id: string; fingerprint: string }) {
       const row = rows.get(id)
       if (!row) {
@@ -19,7 +20,7 @@ const fakeRecords = () => {
       if (row.fingerprint !== fingerprint) {
         return { state: "different_body" }
       }
-      return row.status === null ? { state: "running" } : { state: "done", ...row }
+      return row.status === null ? { state: this.silent ? "unknown" : "running" } : { state: "done", ...row }
     },
     async finish(id: string, _claim: string, answer: Partial<Row>) {
       Object.assign(rows.get(id)!, answer)
@@ -50,7 +51,7 @@ const setup = (options?: Parameters<typeof safeRetry>[0]) => {
     res.status = (s: number) => ((res.statusCode = s), res)
     res.send = (b: string) => {
       sent.status = res.statusCode
-      sent.body = JSON.parse(b)
+      sent.body = b ? JSON.parse(b) : undefined
       res.emit("finish")
       return res
     }
@@ -108,8 +109,48 @@ describe("safeRetry", () => {
     expect(runs()).toBe(1)
   })
 
-  it.each([500, 503, 409, 429])("lets the key run again after a %i", async (status) => {
+  it.each([500, 503, 408])("doesn't run again after a %i, because the change may be saved", async (status) => {
     const { call, runs } = setup()
+    await call({ a: 1 }, key, (res) => res.status(status).json({ message: "could not read the cart" }))
+    const second = await call({ a: 1 }, key)
+
+    expect(second).toMatchObject({ status, body: { message: "could not read the cart" } })
+    expect(second.headers["idempotent-replayed"]).toBe("true")
+    expect(runs()).toBe(1)
+  })
+
+  it("says so when the first request never answered", async () => {
+    const { call, records, runs } = setup()
+    await call({ a: 1 }, key, () => undefined)
+    records.silent = true
+    const second = await call({ a: 1 }, key)
+
+    expect(second.status).toBe(409)
+    expect(second.body.code).toBe("idempotency_outcome_unknown")
+    expect(second.headers["retry-after"]).toBeUndefined()
+    expect(runs()).toBe(1)
+  })
+
+  it("keeps an empty answer too", async () => {
+    const { call, runs } = setup()
+    await call({ a: 1 }, key, (res) => res.status(204).emit("finish"))
+    const second = await call({ a: 1 }, key)
+
+    expect(second.status).toBe(204)
+    expect(runs()).toBe(1)
+  })
+
+  it.each([409, 425, 429])("lets the key run again after a %i", async (status) => {
+    const { call, runs } = setup()
+    await call({ a: 1 }, key, (res) => res.status(status).json({}))
+    const second = await call({ a: 1 }, key)
+
+    expect(second.status).toBe(200)
+    expect(runs()).toBe(2)
+  })
+
+  it.each([500, 503, 408])("runs again after a %i when told to, as ACP asks", async (status) => {
+    const { call, runs } = setup({ rerunWhenUnsure: true })
     await call({ a: 1 }, key, (res) => res.status(status).json({}))
     const second = await call({ a: 1 }, key)
 

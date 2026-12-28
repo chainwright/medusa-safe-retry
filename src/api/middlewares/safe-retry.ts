@@ -9,8 +9,14 @@ type Options = {
   required?: boolean
   /** How long an answer can be asked for again. ACP asks for at least 24 hours. */
   keepSeconds?: number
-  /** After this long without an answer the first attempt counts as dead, and the same key runs again. */
+  /** After this long without an answer the first attempt counts as dead. */
   leaseSeconds?: number
+  /**
+   * What a repeat does when nobody can tell whether the first attempt made its change: it answered 5xx or 408,
+   * or never answered. Off: it never runs again, the caller gets that answer back and should look at the cart.
+   * On: it runs again, as ACP asks (section 6: a 5xx must not be kept). Only for routes that are safe to run twice.
+   */
+  rerunWhenUnsure?: boolean
 }
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex")
@@ -27,11 +33,21 @@ const canonical = (value: unknown): string => {
   return JSON.stringify(value) ?? "null"
 }
 
-// Answers that mean "try again": keeping them would hand the same failure back for a day.
-const temporary = (status: number) => status >= 500 || [408, 409, 425, 429].includes(status)
+// Refused before anything ran: the same key may try again.
+const refused = (status: number) => [409, 425, 429].includes(status)
+
+// The change may already be saved: Medusa's cart routes change the cart first and read it back afterwards.
+const unsure = (status: number) => status >= 500 || status === 408
 
 /** The same POST with the same Idempotency-Key runs once. Every repeat gets the first answer back. */
-export function safeRetry({ required = false, keepSeconds = 86_400, leaseSeconds = 300 }: Options = {}) {
+export function safeRetry({
+  required = false,
+  keepSeconds = 86_400,
+  leaseSeconds = 300,
+  rerunWhenUnsure = false,
+}: Options = {}) {
+  const runsAgain = (status: number) => refused(status) || (rerunWhenUnsure && unsure(status))
+
   return async (req: MedusaRequest, res: MedusaResponse, next: MedusaNextFunction) => {
     if (req.method !== "POST") {
       return next()
@@ -63,7 +79,7 @@ export function safeRetry({ required = false, keepSeconds = 86_400, leaseSeconds
 
     let result: Awaited<ReturnType<SafeRetryService["claim"]>>
     try {
-      result = await records.claim({ id, fingerprint, leaseSeconds, keepSeconds })
+      result = await records.claim({ id, fingerprint, leaseSeconds, keepSeconds, rerunWhenUnsure })
     } catch (error) {
       return next(error)
     }
@@ -74,6 +90,13 @@ export function safeRetry({ required = false, keepSeconds = 86_400, leaseSeconds
     if (result.state === "running") {
       res.set("Retry-After", "1")
       return refuse(409, "idempotency_in_flight", "A request with this Idempotency-Key is currently being processed")
+    }
+    if (result.state === "unknown") {
+      return refuse(
+        409,
+        "idempotency_outcome_unknown",
+        "The first request with this Idempotency-Key never answered, so its change may or may not have been made. Check before sending it again with a new key"
+      )
     }
     if (result.state === "done") {
       res.set("Idempotent-Replayed", "true")
@@ -91,7 +114,7 @@ export function safeRetry({ required = false, keepSeconds = 86_400, leaseSeconds
       }
       settled = true
       const status = res.statusCode
-      const saved = temporary(status)
+      const saved = runsAgain(status)
         ? records.release(id, claim)
         : records.finish(id, claim, { status, content_type: res.get("Content-Type") ?? null, body })
       saved
@@ -101,8 +124,12 @@ export function safeRetry({ required = false, keepSeconds = 86_400, leaseSeconds
     }) as typeof res.send
     res.on("finish", () => {
       if (!settled) {
-        settled = true // a stream or an empty answer: nothing to replay
-        records.release(id, claim).catch(() => undefined)
+        settled = true // an empty answer: a repeat gets the same status and no body
+        const status = res.statusCode
+        const saved = runsAgain(status)
+          ? records.release(id, claim)
+          : records.finish(id, claim, { status, content_type: res.get("Content-Type") ?? null, body: "" })
+        saved.catch((error) => logger.error(`safe-retry could not save the answer: ${(error as Error).message}`))
       }
     })
     next()
