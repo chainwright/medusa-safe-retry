@@ -1,4 +1,4 @@
-import { defineMiddlewares } from "@medusajs/framework/http"
+import { authenticate, defineMiddlewares } from "@medusajs/framework/http"
 import { safeRetry } from "./middlewares/safe-retry"
 
 export default defineMiddlewares({
@@ -8,5 +8,7 @@ export default defineMiddlewares({
     { matcher: "/store/carts/*", method: ["POST"], middlewares: [safeRetry()] },
     // Starting the payment with the provider.
     { matcher: "/store/payment-collections/*", method: ["POST"], middlewares: [safeRetry()] },
+    // Who is asking has to be worked out the same way as on the cart routes, a guest included.
+    { matcher: "/store/safe-retry", method: ["GET"], middlewares: [authenticate("customer", ["session", "bearer"], { allowUnauthenticated: true })] },
   ],
 })

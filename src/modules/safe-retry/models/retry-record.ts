@@ -9,6 +9,10 @@ const RetryRecord = model.define("retry_record", {
   status: model.number().nullable(), // null while the first attempt is still running
   content_type: model.text().nullable(),
   body: model.text().nullable(),
+  path: model.text().nullable(),
+  tracked: model.boolean().default(false), // changes to the cart's items are written down in retry_change
+  outcome: model.text().nullable(), // "committed" or "failed", null while it isn't known
+  closed_at: model.dateTime().nullable(), // the attempt went silent and may not change anything any more
 })
 
 export default RetryRecord

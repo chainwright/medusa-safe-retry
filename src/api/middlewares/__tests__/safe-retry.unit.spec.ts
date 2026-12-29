@@ -2,7 +2,7 @@ import { EventEmitter } from "events"
 import { safeRetry } from "../safe-retry"
 import covered from "../../middlewares"
 
-type Row = { fingerprint: string; claim: string; status: number | null; content_type: string | null; body: string | null; silent?: boolean }
+type Row = { fingerprint: string; claim: string; status: number | null; content_type: string | null; body: string | null; outcome?: string | null; silent?: boolean }
 
 /** The service without its database: same answers, kept in a Map. */
 const fakeRecords = () => {
@@ -10,9 +10,22 @@ const fakeRecords = () => {
   let n = 0
   return {
     rows,
+    settings: { keepSeconds: 86_400, leaseSeconds: 300, rememberSeconds: 2_592_000 },
+    knows: undefined as string | undefined, // what the database says about an attempt that answered with an error
+    expired: false,
     silent: false, // the first attempt has been quiet for longer than the lease
-    async claim({ id, fingerprint }: { id: string; fingerprint: string }) {
+    async claim({ id, fingerprint }: { id: string; fingerprint: string }): Promise<any> {
       const row = rows.get(id)
+      if (row && this.expired) {
+        return { state: "expired" }
+      }
+      if (row?.outcome === "failed" && row.fingerprint === fingerprint && (row.status ?? 500) >= 500) {
+        rows.delete(id)
+        return { ...(await this.claim({ id, fingerprint })), again: true }
+      }
+      if (row?.outcome === "committed" && row.status === null) {
+        return { state: "committed" }
+      }
       if (!row) {
         const claim = `claim_${++n}`
         rows.set(id, { fingerprint, claim, status: null, content_type: null, body: null })
@@ -24,8 +37,11 @@ const fakeRecords = () => {
       return row.status === null ? { state: this.silent || row.silent ? "unknown" : "running" } : { state: "done", ...row }
     },
     failing: undefined as Error | undefined, // the database refuses to save
-    async giveUp(id: string) {
-      rows.get(id)!.silent = true
+    async outcomeOf(_: unknown, { status }: { status: number }) {
+      return status < 300 ? "committed" : this.knows ?? null
+    },
+    async giveUp(id: string, _claim: string, outcome: string | null) {
+      Object.assign(rows.get(id)!, { silent: true, outcome })
     },
     async finish(id: string, _claim: string, answer: Partial<Row>) {
       if (this.failing) {
@@ -43,6 +59,7 @@ const setup = (options?: Parameters<typeof safeRetry>[0]) => {
   const records = fakeRecords()
   const middleware = safeRetry(options)
   const logged: string[] = []
+  const noted: string[] = []
   let runs = 0
 
   /** Sends one request; `handler` answers it unless the middleware does. */
@@ -77,7 +94,7 @@ const setup = (options?: Parameters<typeof safeRetry>[0]) => {
       method, body, originalUrl: url,
       auth_context: actor ? { actor_id: actor } : undefined,
       get: (k: string) => headers[k.toLowerCase()],
-      scope: { resolve: (name: string) => (name === "safeRetry" ? records : { error: (line: string) => logged.push(line) }) },
+      scope: { resolve: (name: string) => (name === "safeRetry" ? records : { error: (line: string) => logged.push(line), warn: (line: string) => noted.push(line), info: (line: string) => noted.push(line) }) },
     }
     await middleware(req, res, () => {
       runs++
@@ -86,7 +103,7 @@ const setup = (options?: Parameters<typeof safeRetry>[0]) => {
     await new Promise(setImmediate)
     return sent
   }
-  return { call, records, logged, runs: () => runs }
+  return { call, records, logged, noted, runs: () => runs }
 }
 
 describe("safeRetry", () => {
@@ -176,6 +193,50 @@ describe("safeRetry", () => {
     expect(runs()).toBe(2)
   })
 
+  it("runs the same key again when the first attempt is known to have changed nothing", async () => {
+    const { call, records, runs } = setup()
+    records.knows = "failed"
+    const first = await call({ a: 1 }, key, (res) => res.status(500).json({}))
+    const second = await call({ a: 1 }, key)
+
+    expect(first.headers["idempotency-outcome"]).toBe("failed")
+    expect(second.status).toBe(200)
+    expect(second.headers["idempotent-replayed"]).toBeUndefined()
+    expect(runs()).toBe(2)
+  })
+
+  it("says that the change was made when only the answer failed", async () => {
+    const { call, records, runs } = setup()
+    records.knows = "committed"
+    await call({ a: 1 }, key, (res) => res.status(500).json({}))
+    const second = await call({ a: 1 }, key)
+
+    expect(second.status).toBe(500)
+    expect(second.headers["idempotency-outcome"]).toBe("committed")
+    expect(runs()).toBe(1)
+  })
+
+  it("refuses a key whose answer is no longer kept instead of running it as a new request", async () => {
+    const { call, records, runs } = setup()
+    await call({ a: 1 }, key)
+    records.expired = true
+    const second = await call({ a: 1 }, key)
+
+    expect(second.status).toBe(409)
+    expect(second.body.code).toBe("idempotency_key_expired")
+    expect(runs()).toBe(1)
+  })
+
+  it("logs what happened to a repeat without the key itself", async () => {
+    const { call, noted } = setup()
+    await call({ a: 1 }, key)
+    await call({ a: 1 }, key)
+    await call({ a: 2 }, key)
+
+    expect(noted.map((line) => line.split(" ")[1])).toEqual(["replayed", "conflict"])
+    expect(noted.join()).not.toContain("idp_123")
+  })
+
   it("repeats a refusal with its status", async () => {
     const { call, runs } = setup()
     await call({ a: 1 }, key, (res) => res.status(400).json({ message: "no such variant" }))
@@ -237,7 +298,7 @@ describe("safeRetry", () => {
 
     expect(first.status).toBe(first.raw ? 201 : 200)
     expect(second.status).toBe(409)
-    expect(second.body.code).toBe("idempotency_outcome_unknown")
+    expect(second.body.code).toBe("idempotency_committed") // a 2xx: the change was made, only the answer is missing
     expect(runs()).toBe(1)
   })
 
@@ -261,7 +322,7 @@ describe("safeRetry", () => {
   it("covers what happens to a cart and the start of a payment, not the making of a cart", () => {
     const matchers = (covered.routes ?? []).map((route) => route.matcher)
 
-    expect(matchers).toEqual(["/store/carts/*", "/store/payment-collections/*"])
+    expect(matchers).toEqual(["/store/carts/*", "/store/payment-collections/*", "/store/safe-retry"])
   })
 
   it("runs once when the same route is covered twice", async () => {
