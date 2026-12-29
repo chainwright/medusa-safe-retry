@@ -25,7 +25,7 @@ Medusa already protects the payment itself. In every run there was one order and
 ## Add it
 
 ```bash
-npm install https://github.com/chainwright/medusa-safe-retry/releases/download/v0.3.0/medusa-safe-retry-0.3.0.tgz
+npm install https://github.com/chainwright/medusa-safe-retry/releases/download/v0.3.1/medusa-safe-retry-0.3.1.tgz
 ```
 
 Register the plugin in `medusa-config.ts`:
@@ -146,6 +146,8 @@ The lock is a row in Postgres, so the servers don't have to know about each othe
 A `500` doesn't mean the item wasn't added. Medusa changes the cart first and reads it back afterwards, so if that second step fails, the caller gets an error and the item is in the cart anyway. A server that dies halfway leaves even less to go by.
 
 So the plugin writes down what happened to the cart's items in the same database transaction that changes them. Either both are saved or neither is, and after a crash the answer is in the database. When the lease runs out, the first attempt is closed before its outcome is given out. If that server was only frozen and wakes up later, its transaction is refused.
+
+Only item changes are closed like that. An order or a payment that is still waiting for a slow bank says `outcome_unknown` after the lease, keeps going, and once it's done a repeat gets its answer.
 
 | | After a `5xx` | After a crash |
 |---|---|---|

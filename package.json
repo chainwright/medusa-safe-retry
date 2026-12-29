@@ -1,6 +1,6 @@
 {
   "name": "medusa-safe-retry",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Idempotency-Key for Medusa carts: a request sent twice runs once, and every repeat gets the first answer back.",
   "author": "Roman Pryvrotskyi",
   "license": "MIT",

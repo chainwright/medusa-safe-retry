@@ -1,5 +1,5 @@
 import { EventEmitter } from "events"
-import { safeRetry } from "../safe-retry"
+import { cartIn, safeRetry } from "../safe-retry"
 import covered from "../../middlewares"
 
 type Row = { fingerprint: string; claim: string; status: number | null; content_type: string | null; body: string | null; outcome?: string | null; silent?: boolean }
@@ -335,6 +335,13 @@ describe("safeRetry", () => {
     expect([first.status, second.status]).toEqual([200, 200])
     expect(second.headers["idempotent-replayed"]).toBe("true")
     expect(runs()).toBe(1)
+  })
+
+  it("reads the cart id the way the route does", () => {
+    expect(cartIn("/store/carts/cart_1/line-items")).toBe("cart_1")
+    expect(cartIn("/store/carts/cart%5F1/line-items")).toBe("cart_1")
+    expect(cartIn("/store/carts/%E0%A4%A/line-items")).toBeUndefined()
+    expect(cartIn("/store/payment-collections/pay_1/payment-sessions")).toBeUndefined()
   })
 
   it("leaves other methods alone", async () => {

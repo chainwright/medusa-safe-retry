@@ -133,13 +133,16 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
     const db = ctx.transactionManager
     await db.execute(`set local lock_timeout = '2s'`)
     // the only lock that waits for a transaction of that attempt, see tracking.ts
-    await db.execute(`select 1 from retry_record where id = ? for update`, [id])
+    const [open] = await db.execute(`select path, tracked from retry_record where id = ? for update`, [id])
+    if (!open?.tracked || !LINE_ITEMS.test(open.path)) {
+      return null // stopping it would tell nobody anything, and it may be an order waiting for a slow bank. If it answers after all, that is kept
+    }
     const [row] = await db.execute(
       `update retry_record set closed_at = coalesce(closed_at, now()), updated_at = now()
-       where id = ? and status is null returning claim, path, tracked, outcome`,
+       where id = ? and status is null returning claim, outcome`,
       [id]
     )
-    if (!row || row.outcome || !row.tracked || !LINE_ITEMS.test(row.path)) {
+    if (!row || row.outcome) {
       return row?.outcome ?? null
     }
     const outcome = (await this.changesOf(db, id, row.claim)).length ? "committed" : "failed"

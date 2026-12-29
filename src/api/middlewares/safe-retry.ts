@@ -4,10 +4,10 @@ import { asValue } from "@medusajs/framework/awilix"
 import { ContainerRegistrationKeys, Modules } from "@medusajs/framework/utils"
 import { SAFE_RETRY_MODULE } from "../../modules/safe-retry"
 import type SafeRetryService from "../../modules/safe-retry/service"
-import type { Outcome, Settings } from "../../modules/safe-retry/service"
+import type { Outcome } from "../../modules/safe-retry/service"
 import { canTrack, during, stopTracking, watchEngine, type Operation } from "../../modules/safe-retry/tracking"
 
-type Options = Partial<Settings> & {
+type Options = {
   /** Refuse a POST that has no key, as ACP asks. Off: a request without a key runs as before. */
   required?: boolean
   /**
@@ -41,7 +41,15 @@ const refused = (status: number) => [409, 425, 429].includes(status)
 // The change may already be saved: Medusa's cart routes change the cart first and read it back afterwards.
 const unsure = (status: number) => status >= 500 || status === 408
 
-const CART_ID = /^\/store\/carts\/([^/]+)/
+/** The id as the route sees it: Express decodes the address, so cart%5F1 is cart_1. */
+export const cartIn = (address: string) => {
+  const id = /^\/store\/carts\/([^/]+)/.exec(address)?.[1]
+  try {
+    return id && decodeURIComponent(id)
+  } catch {
+    return undefined
+  }
+}
 
 // Medusa's own routes: one workflow makes the change, so how it ended says whether the change was made.
 const ONE_WORKFLOW = /^\/store\/(carts|payment-collections)\/[^/]+/
@@ -59,7 +67,6 @@ export function recordId(req: MedusaRequest, path: string, key: string) {
 export function safeRetry({
   required = false,
   rerunWhenUnsure = false,
-  ...own
 }: Options = {}) {
   const runsAgain = (status: number) => refused(status) || (rerunWhenUnsure && unsure(status))
 
@@ -95,12 +102,12 @@ export function safeRetry({
       logger[level](`safe-retry ${event} ${JSON.stringify({ op: id.slice(0, 12), path: address, ...more })}`)
     const tell = (outcome: Outcome | null) => outcome && res.set("Idempotency-Outcome", outcome)
 
-    const cartId = CART_ID.exec(address)?.[1]
+    const cartId = cartIn(address)
     let tracked = false
     let result: Awaited<ReturnType<SafeRetryService["claim"]>>
     try {
       tracked = !!cartId && (await canTrack(req.scope, (message) => logger.warn(message)))
-      result = await records.claim({ ...records.settings, ...own, id, fingerprint, path: address, tracked, rerunWhenUnsure })
+      result = await records.claim({ ...records.settings, id, fingerprint, path: address, tracked, rerunWhenUnsure })
     } catch (error) {
       return next(error)
     }
