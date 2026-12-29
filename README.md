@@ -49,7 +49,7 @@ If you've set `corsOptions.allowedHeaders`, add `Idempotency-Key` to it. A store
 
 Creating a cart (`POST /store/carts`) isn't covered, see [who is asking](#who-is-asking).
 
-Tested in clean shops on Medusa 2.18.0 and 2.25.6, two servers each.
+Tested in clean shops on Medusa 2.18.0, 2.25.4 with Redis, and 2.25.6, two servers each.
 
 Three settings, with their defaults:
 
