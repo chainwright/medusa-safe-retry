@@ -83,6 +83,18 @@ A missing key gets `400 idempotency_key_required`, a request that is still runni
 
 Answers are kept for 24 hours in your own Postgres, in one table. A job clears old ones every hour. Refusals are kept too.
 
+### What it costs
+
+Medusa 2.25.6 and Postgres 17 on a two-core machine, 120 additions to the cart each way, taken in turns:
+
+| | Without a key | With a key |
+|---|---|---|
+| Middle time, cart with 1 item | 98.6 ms | 100.1 ms |
+| Middle time, cart with 5 items | 102.2 ms | 103.8 ms |
+| Ten shoppers at once, additions per second | 12.4 to 12.7 | 12.2 to 12.8 |
+
+An answer takes about 2.3 KB in Postgres until it's cleared.
+
 ### When nobody can tell
 
 A `500` doesn't mean the item wasn't added. Medusa changes the cart first and reads it back afterwards, so if that second step fails, the caller gets an error and the item is in the cart anyway. The same goes for a server that dies halfway.
