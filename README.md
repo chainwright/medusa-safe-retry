@@ -95,6 +95,18 @@ Medusa 2.25.6 and Postgres 17 on a two-core machine, 120 additions to the cart e
 
 An answer takes about 2.3 KB in Postgres until it's cleared.
 
+### Several servers and Redis
+
+The lock is a row in Postgres, so the servers don't have to know about each other. Tested on Medusa 2.25.6 set up like its [deployment guide](https://docs.medusajs.com/learn/deployment/general): two servers, a worker, and the Redis modules for events, workflows, caching and locking.
+
+| What happened | Result |
+|---|---|
+| The repeat went to the other server | 1 extra item, the same answer |
+| 40 copies split between both servers | 1 extra item |
+| 20 payments at once with one key, split between both servers | 1 order |
+| Redis froze for four seconds while an item was being added | requests waited, 1 extra item |
+| Redis was restarted in the middle of a payment | 1 order, the repeat got the same order back |
+
 ### When nobody can tell
 
 A `500` doesn't mean the item wasn't added. Medusa changes the cart first and reads it back afterwards, so if that second step fails, the caller gets an error and the item is in the cart anyway. The same goes for a server that dies halfway.
