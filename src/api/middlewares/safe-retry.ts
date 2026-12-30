@@ -70,16 +70,21 @@ export const plain = (address: string) =>
 
 /**
  * One row per caller, address and key. The status route finds the same row with this. Releases before 0.3.2 kept
- * cart%5F1 and cart_1 apart: a row they left under this very spelling is still this request's row.
+ * cart%5F1 and cart_1 apart, so a row they left is looked for under the spelling that was sent and under the two ways
+ * to encode the underscore, the only character in Medusa's ids that anyone encodes. The key is hashed into the id,
+ * which is why a migration can't rename those rows.
  */
-export async function recordId(req: MedusaRequest, path: string, key: string, has: (id: string) => Promise<boolean>) {
+export async function recordId(req: MedusaRequest, path: string, key: string, known: (ids: string[]) => Promise<Set<string>>) {
   // The caller is who Medusa says it is. A token changes with every login and refresh, and the same customer can
   // come with a session cookie instead, so the Authorization header only counts when Medusa names nobody.
   const actor: string = (req as any).auth_context?.actor_id ?? ""
   const who = [actor ? "" : req.get("authorization") ?? "", req.get("x-publishable-api-key") ?? "", actor]
-  const id = (address: string) => hash(JSON.stringify([who, address, key]))
-  const [sent, address] = [path.replace(/\/+$/, ""), plain(path)]
-  return sent !== address && (await has(id(sent))) ? id(sent) : id(address)
+  const address = plain(path)
+  const ids = [path.replace(/\/+$/, ""), address, address.replace(/_/g, "%5F"), address.replace(/_/g, "%5f")].map((spelling) =>
+    hash(JSON.stringify([who, spelling, key]))
+  )
+  const found = await known([...new Set(ids)])
+  return ids.find((id) => found.has(id)) ?? ids[1]
 }
 
 /** The same POST with the same Idempotency-Key runs once. Every repeat gets the first answer back. */
@@ -116,7 +121,7 @@ export function safeRetry({
     const logger = req.scope.resolve(ContainerRegistrationKeys.LOGGER)
     let id: string
     try {
-      id = await recordId(req, path, key, (known) => records.has(known))
+      id = await recordId(req, path, key, (ids) => records.known(ids))
     } catch (error) {
       return next(error)
     }

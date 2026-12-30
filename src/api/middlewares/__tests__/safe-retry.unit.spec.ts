@@ -15,8 +15,8 @@ const fakeRecords = () => {
     knows: undefined as string | undefined, // what the database says about an attempt that answered with an error
     expired: false,
     silent: false, // the first attempt has been quiet for longer than the lease
-    async has(id: string) {
-      return rows.has(id)
+    async known(ids: string[]) {
+      return new Set(ids.filter((id) => rows.has(id)))
     },
     async claim({ id, fingerprint }: { id: string; fingerprint: string }): Promise<any> {
       const row = rows.get(id)
@@ -364,11 +364,17 @@ describe("safeRetry", () => {
     expect(repeat.headers["idempotent-replayed"]).toBe("true")
   })
 
-  it("finds the row an older release left under the encoded address", async () => {
+  it.each([
+    ["cart%5F1", "cart%5F1"],
+    ["cart%5F1", "cart_1"],
+    ["cart%5f1", "cart_1"],
+    ["cart%5f1", "cart%5F1"],
+    ["cart_1", "cart%5F1"],
+  ])("finds the row an older release left under %s when the repeat says %s", async (before, now) => {
     const { call, records, runs } = setup()
-    const old = createHash("sha256").update(JSON.stringify([["", "", ""], "/store/x/cart%5F1", "idp_123"])).digest("hex")
+    const old = createHash("sha256").update(JSON.stringify([["", "", ""], `/store/x/${before}`, "idp_123"])).digest("hex")
     records.rows.set(old, { fingerprint: "someone else's", claim: "c", status: null, content_type: null, body: null })
-    const repeat = await call({ a: 1 }, key, undefined, { url: "/store/x/cart%5F1" })
+    const repeat = await call({ a: 1 }, key, undefined, { url: `/store/x/${now}` })
 
     expect(runs()).toBe(0)
     expect(repeat.status).toBe(422)

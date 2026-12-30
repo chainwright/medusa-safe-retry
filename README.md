@@ -25,7 +25,7 @@ Medusa already protects the payment itself. In every run there was one order and
 ## Add it
 
 ```bash
-npm install https://github.com/chainwright/medusa-safe-retry/releases/download/v0.3.2/medusa-safe-retry-0.3.2.tgz
+npm install https://github.com/chainwright/medusa-safe-retry/releases/download/v0.3.3/medusa-safe-retry-0.3.3.tgz
 ```
 
 Register the plugin in `medusa-config.ts`:
@@ -87,7 +87,7 @@ await sdk.client.fetch(`/store/safe-retry?path=/store/carts/${id}/line-items`, {
 
 There is no migration. Requests the older version left unfinished may say `outcome_unknown` where they said `failed` before, because 0.3.0 could miss a change it had made. They end when their answers expire, after a day by default.
 
-If your storefront sends cart ids encoded (`cart%5F1`), stop the old servers before starting the new ones. The two versions file such a request under different names, so while both run, a repeat that reaches the old one would run again.
+If your storefront sends cart ids encoded (`cart%5F1`), stop the old servers before starting the new ones. The two versions file such a request under different names, so while both run, a repeat that reaches the old one would run again. Requests the old version filed as `cart%5F1` or `cart%5f1` are found again however the repeat spells the id. Any other encoding, say of the letters, is only found under the spelling it was first sent with.
 
 ### Other routes
 
@@ -202,8 +202,10 @@ Run the test from your project's folder, against a shop with seeded products. It
 DATABASE_URL=postgres://… BASE=http://127.0.0.1:9000 ONLY=lineItem,crowd,hungUp,failure node path/to/lost-answers.mjs
 ```
 
+`left-behind.mjs` checks what happens to requests that an older release or a dead server left unfinished. It needs only `DATABASE_URL` and `BASE`, and it edits rows in `retry_record`.
+
 With the tutorial's checkout routes installed, add `session,payment` and set `AGENT_KEY`, `SIGNATURE_KEY` and `PROVIDER`. The last group, `slowBank`, needs a payment provider that takes a couple of seconds to answer.
 
-Thanks to [SinnerAir](https://github.com/medusajs/medusa/discussions/17796), who tested every release on a separate Medusa instance and found that a `500` could still add the item twice, that an update could bring an old mistake along, and that cleaning up could turn `committed` into `failed`.
+Thanks to [SinnerAir](https://github.com/medusajs/medusa/discussions/17796), who tested every release on a separate Medusa instance and found that a `500` could still add the item twice, that an update could bring an old mistake along, that cleaning up could turn `committed` into `failed`, and that asking about a request could stop its repeat.
 
 MIT

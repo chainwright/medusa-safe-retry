@@ -116,7 +116,7 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
       if (!row.silent) {
         return { state: "running" }
       }
-      const outcome = believed(row.claim, row.outcome) ?? (settled ? null : await this.close(id))
+      const outcome = believed(row.claim, row.outcome) ?? (settled ? null : await this.close(id, row.claim))
       if (outcome !== "failed" || settled) {
         return { state: outcome === "committed" ? "committed" : outcome === "running" ? "running" : "unknown" }
       }
@@ -128,10 +128,11 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
   /**
    * The attempt went silent. From here on it can't touch the cart, so what it did is final and can be told.
    * Waits for a transaction of that attempt that is still open; if it stays open, the attempt is not dead.
+   * `claim` is the attempt that was seen silent. A silent attempt stays silent, so its claim is all there is to check again.
    */
-  async close(id: string): Promise<Outcome | "running" | null> {
+  async close(id: string, claim: string): Promise<Outcome | "running" | null> {
     try {
-      return await this.close_(id)
+      return await this.close_(id, claim)
     } catch (error) {
       if (/lock timeout/i.test(String((error as Error)?.message))) {
         return "running"
@@ -141,12 +142,15 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
   }
 
   @InjectTransactionManager()
-  protected async close_(id: string, @MedusaContext() ctx: any = {}): Promise<Outcome | null> {
+  protected async close_(id: string, claim: string, @MedusaContext() ctx: any = {}): Promise<Outcome | "running" | null> {
     const db = ctx.transactionManager
     await db.execute(`set local lock_timeout = '2s'`)
     // the only lock that waits for a transaction of that attempt, see tracking.ts
-    const [open] = await db.execute(`select path, tracked, claim from retry_record where id = ? for update`, [id])
-    if (!open?.tracked || !LINE_ITEMS.test(open.path)) {
+    const [open] = await db.execute(`select path, tracked, claim, status from retry_record where id = ? for update`, [id])
+    if (!open || open.claim !== claim || open.status !== null) {
+      return "running" // while this waited, a repeat took the key over or the answer came after all. Neither is for us to end
+    }
+    if (!open.tracked || !LINE_ITEMS.test(open.path)) {
       return null // stopping it would tell nobody anything, and it may be an order waiting for a slow bank. If it answers after all, that is kept
     }
     const changed = (await this.changesOf(db, id, open.claim)).length > 0
@@ -199,8 +203,9 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
   }
 
   @InjectManager()
-  async has(id: string, @MedusaContext() ctx: any = {}): Promise<boolean> {
-    return (await ctx.manager.execute(`select 1 from retry_record where id = ?`, [id])).length > 0
+  async known(ids: string[], @MedusaContext() ctx: any = {}): Promise<Set<string>> {
+    const rows = await ctx.manager.execute(`select id from retry_record where id in (${ids.map(() => "?").join(", ")})`, ids)
+    return new Set(rows.map((row: { id: string }) => row.id))
   }
 
   @InjectManager()
@@ -234,7 +239,7 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
     }
     let open = false
     if (row.status === null && !believed(row.claim, row.outcome)) {
-      open = !row.silent || (await this.close(id)) === "running"
+      open = !row.silent || (await this.close(id, row.claim)) === "running"
       row = (await read()) ?? row
     }
     return {
