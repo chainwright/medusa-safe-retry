@@ -30,6 +30,18 @@ const CART = /^\/store\/carts\/[^/]+(?!.*\/complete$)(\/.*)?$/
 /** Completing a cart answers 200 without an order when the payment didn't go through. */
 const COMPLETE = /^\/store\/carts\/[^/]+\/complete$/
 
+/**
+ * No change on record only means "nothing was changed" when the attempt surely wrote its changes down. Releases before
+ * 0.3.2 didn't always (a cart id sent as cart%5F1), and one of their servers may still be running next to this one.
+ * So an attempt of this release says so in its claim, and nobody else's "failed" is believed.
+ */
+const WITNESSED = "w1:"
+const believed = (claim: string, outcome: Outcome | null) => (outcome === "failed" && !claim.startsWith(WITNESSED) ? null : outcome)
+const FAILED = `(outcome = 'failed' and claim like '${WITNESSED}%')`
+
+const UNKNOWN = `((outcome = 'failed' and claim not like '${WITNESSED}%') or (outcome is null
+  and (status is not null or closed_at is not null or claimed_at < now() - ? * interval '1 second')))`
+
 const net = (rows: { changes: Change[] | string }[]): Change[] => {
   const all = new Map<string, Change>()
   for (const { changes } of rows) {
@@ -63,7 +75,7 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
     input: { id: string; fingerprint: string; path: string; tracked: boolean; rerunWhenUnsure: boolean } & Settings,
     @MedusaContext() ctx: any = {}
   ): Promise<Claim> {
-    const claim = randomUUID()
+    const claim = WITNESSED + randomUUID()
     const { id, fingerprint, path, tracked, leaseSeconds, keepSeconds, rememberSeconds, rerunWhenUnsure } = input
     for (const settled of [false, true]) {
       const won = await ctx.manager.execute(
@@ -75,7 +87,7 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
            status = null, content_type = null, body = null, outcome = null, closed_at = null, updated_at = now()
          where retry_record.expires_at < now() - ? * interval '1 second'
             or (retry_record.fingerprint = excluded.fingerprint and retry_record.expires_at >= now() and (
-                 (retry_record.outcome = 'failed' and coalesce(retry_record.status, 500) in (408, 500, 501, 502, 503, 504))
+                 (retry_record.outcome = 'failed' and retry_record.claim like '${WITNESSED}%' and coalesce(retry_record.status, 500) in (408, 500, 501, 502, 503, 504))
                  or (?::boolean and retry_record.status is null and retry_record.claimed_at < now() - ? * interval '1 second')))
          returning created_at < now() as again`,
         [id, fingerprint, claim, keepSeconds, path, tracked, rerunWhenUnsure ? 0 : rememberSeconds, rerunWhenUnsure, leaseSeconds]
@@ -84,7 +96,7 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
         return { state: "mine", claim, again: won[0].again }
       }
       const [row] = await ctx.manager.execute(
-        `select fingerprint, status, content_type, body, outcome, expires_at < now() as expired,
+        `select claim, fingerprint, status, content_type, body, outcome, expires_at < now() as expired,
                 claimed_at < now() - ? * interval '1 second' as silent
          from retry_record where id = ?`,
         [leaseSeconds, id]
@@ -99,12 +111,12 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
         return { state: "different_body" }
       }
       if (row.status !== null) {
-        return { state: "done", status: row.status, content_type: row.content_type, body: row.body, outcome: row.outcome }
+        return { state: "done", status: row.status, content_type: row.content_type, body: row.body, outcome: believed(row.claim, row.outcome) }
       }
       if (!row.silent) {
         return { state: "running" }
       }
-      const outcome = row.outcome ?? (settled ? null : await this.close(id))
+      const outcome = believed(row.claim, row.outcome) ?? (settled ? null : await this.close(id))
       if (outcome !== "failed" || settled) {
         return { state: outcome === "committed" ? "committed" : outcome === "running" ? "running" : "unknown" }
       }
@@ -133,19 +145,23 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
     const db = ctx.transactionManager
     await db.execute(`set local lock_timeout = '2s'`)
     // the only lock that waits for a transaction of that attempt, see tracking.ts
-    const [open] = await db.execute(`select path, tracked from retry_record where id = ? for update`, [id])
+    const [open] = await db.execute(`select path, tracked, claim from retry_record where id = ? for update`, [id])
     if (!open?.tracked || !LINE_ITEMS.test(open.path)) {
       return null // stopping it would tell nobody anything, and it may be an order waiting for a slow bank. If it answers after all, that is kept
     }
+    const changed = (await this.changesOf(db, id, open.claim)).length > 0
+    if (!changed && !open.claim.startsWith(WITNESSED)) {
+      return null // nothing on record, and no promise that there would be
+    }
     const [row] = await db.execute(
       `update retry_record set closed_at = coalesce(closed_at, now()), updated_at = now()
-       where id = ? and status is null returning claim, outcome`,
+       where id = ? and status is null returning outcome`,
       [id]
     )
-    if (!row || row.outcome) {
-      return row?.outcome ?? null
+    if (!row) {
+      return null
     }
-    const outcome = (await this.changesOf(db, id, row.claim)).length ? "committed" : "failed"
+    const outcome = changed ? "committed" : row.outcome ?? "failed"
     await db.execute(`update retry_record set outcome = ? where id = ?`, [outcome, id])
     return outcome
   }
@@ -183,6 +199,11 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
   }
 
   @InjectManager()
+  async has(id: string, @MedusaContext() ctx: any = {}): Promise<boolean> {
+    return (await ctx.manager.execute(`select 1 from retry_record where id = ?`, [id])).length > 0
+  }
+
+  @InjectManager()
   async release(id: string, claim: string, @MedusaContext() ctx: any = {}) {
     await ctx.manager.execute(`delete from retry_record where id = ? and claim = ? and status is null and closed_at is null`, [id, claim])
   }
@@ -212,12 +233,12 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
       return null
     }
     let open = false
-    if (row.status === null && !row.outcome) {
+    if (row.status === null && !believed(row.claim, row.outcome)) {
       open = !row.silent || (await this.close(id)) === "running"
       row = (await read()) ?? row
     }
     return {
-      status: row.outcome ?? (open && row.status === null ? "in_progress" : "outcome_unknown"),
+      status: believed(row.claim, row.outcome) ?? (open && row.status === null ? "in_progress" : "outcome_unknown"),
       answer_status: row.status,
       changes: await this.changesOf(ctx.manager, id, row.claim),
       started_at: row.claimed_at,
@@ -231,9 +252,9 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
     const [row] = await ctx.manager.execute(
       `select count(*) filter (where status is null and outcome is null and closed_at is null and claimed_at >= now() - ? * interval '1 second') as in_progress,
               count(*) filter (where outcome = 'committed') as committed,
-              count(*) filter (where outcome = 'failed') as failed,
-              count(*) filter (where outcome is null and (status is not null or closed_at is not null or claimed_at < now() - ? * interval '1 second')) as outcome_unknown,
-              min(created_at) filter (where outcome is null and (status is not null or closed_at is not null or claimed_at < now() - ? * interval '1 second')) as oldest_unknown_at
+              count(*) filter (where ${FAILED}) as failed,
+              count(*) filter (where ${UNKNOWN}) as outcome_unknown,
+              min(created_at) filter (where ${UNKNOWN}) as oldest_unknown_at
        from retry_record where expires_at >= now()`,
       Array(3).fill(this.settings.leaseSeconds)
     )
@@ -241,13 +262,17 @@ export default class SafeRetryService extends MedusaService({ RetryRecord }) {
     return { ...Object.fromEntries(Object.entries(counts).map(([k, n]) => [k, Number(n)])), oldest_unknown_at }
   }
 
-  /** Answers go when they expire. The key itself stays for `rememberSeconds`, without the answer. */
+  /**
+   * Answers go when they expire. The key itself stays for `rememberSeconds`, without the answer. What an attempt did
+   * to the cart stays with it for as long as nobody has settled the outcome: it is the only proof there is.
+   */
   @InjectManager()
   async forgetExpired(@MedusaContext() ctx: any = {}) {
     await ctx.manager.execute(`update retry_record set body = null, content_type = null where expires_at < now() and body is not null`)
     await ctx.manager.execute(`delete from retry_record where expires_at < now() - ? * interval '1 second'`, [this.settings.rememberSeconds])
     await ctx.manager.execute(
-      `delete from retry_change c where not exists (select 1 from retry_record r where r.id = c.record_id and r.claim = c.claim and r.expires_at >= now())`
+      `delete from retry_change c where not exists (
+         select 1 from retry_record r where r.id = c.record_id and r.claim = c.claim and (r.expires_at >= now() or r.outcome is null))`
     )
   }
 }

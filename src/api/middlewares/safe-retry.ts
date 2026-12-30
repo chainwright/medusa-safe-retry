@@ -54,13 +54,32 @@ export const cartIn = (address: string) => {
 // Medusa's own routes: one workflow makes the change, so how it ended says whether the change was made.
 const ONE_WORKFLOW = /^\/store\/(carts|payment-collections)\/[^/]+/
 
-/** One row per caller, address and key. The status route finds the same row with this. */
-export function recordId(req: MedusaRequest, path: string, key: string) {
+/** One way to write an address. The route sees cart%5F1 and cart_1 as the same cart, so a repeat may use either. */
+export const plain = (address: string) =>
+  address
+    .replace(/\/+$/, "")
+    .split("/")
+    .map((part) => {
+      try {
+        return encodeURIComponent(decodeURIComponent(part))
+      } catch {
+        return part
+      }
+    })
+    .join("/")
+
+/**
+ * One row per caller, address and key. The status route finds the same row with this. Releases before 0.3.2 kept
+ * cart%5F1 and cart_1 apart: a row they left under this very spelling is still this request's row.
+ */
+export async function recordId(req: MedusaRequest, path: string, key: string, has: (id: string) => Promise<boolean>) {
   // The caller is who Medusa says it is. A token changes with every login and refresh, and the same customer can
   // come with a session cookie instead, so the Authorization header only counts when Medusa names nobody.
   const actor: string = (req as any).auth_context?.actor_id ?? ""
   const who = [actor ? "" : req.get("authorization") ?? "", req.get("x-publishable-api-key") ?? "", actor]
-  return hash(JSON.stringify([who, path.replace(/\/+$/, ""), key]))
+  const id = (address: string) => hash(JSON.stringify([who, address, key]))
+  const [sent, address] = [path.replace(/\/+$/, ""), plain(path)]
+  return sent !== address && (await has(id(sent))) ? id(sent) : id(address)
 }
 
 /** The same POST with the same Idempotency-Key runs once. Every repeat gets the first answer back. */
@@ -91,11 +110,16 @@ export function safeRetry({
     res.set("Idempotency-Key", key)
 
     const [path, query = ""] = req.originalUrl.split("?")
-    const address = path.replace(/\/+$/, "")
-    const id = recordId(req, path, key)
+    const address = plain(path)
     const fingerprint = hash(`${query}\n${canonical(req.body ?? {})}`)
     const records = req.scope.resolve<SafeRetryService>(SAFE_RETRY_MODULE)
     const logger = req.scope.resolve(ContainerRegistrationKeys.LOGGER)
+    let id: string
+    try {
+      id = await recordId(req, path, key, (known) => records.has(known))
+    } catch (error) {
+      return next(error)
+    }
 
     /** One line per event, with the same short id every time, so one request can be followed through the log. */
     const note = (level: "info" | "warn", event: string, more: Record<string, unknown> = {}) =>

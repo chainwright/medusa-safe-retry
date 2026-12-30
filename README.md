@@ -25,7 +25,7 @@ Medusa already protects the payment itself. In every run there was one order and
 ## Add it
 
 ```bash
-npm install https://github.com/chainwright/medusa-safe-retry/releases/download/v0.3.1/medusa-safe-retry-0.3.1.tgz
+npm install https://github.com/chainwright/medusa-safe-retry/releases/download/v0.3.2/medusa-safe-retry-0.3.2.tgz
 ```
 
 Register the plugin in `medusa-config.ts`:
@@ -81,7 +81,13 @@ await sdk.client.fetch(`/store/safe-retry?path=/store/carts/${id}/line-items`, {
 // { operation: { status: "committed", changes: [{ line_item_id: "cali_…", from: 1, to: 2 }], … } }
 ```
 
-`status` is `in_progress`, `committed`, `failed` or `outcome_unknown`. `changes` is what this request did to the items, so it stays right when another tab has changed the cart since.
+`status` is `in_progress`, `committed`, `failed` or `outcome_unknown`. For items it says `failed` only when this attempt was writing its changes down and there are none. If that proof is missing, it says `outcome_unknown`. `changes` is what this request did to the items, so it stays right when another tab has changed the cart since.
+
+### Updating from 0.3.0 or 0.3.1
+
+There is no migration. Requests the older version left unfinished may say `outcome_unknown` where they said `failed` before, because 0.3.0 could miss a change it had made. They end when their answers expire, after a day by default.
+
+If your storefront sends cart ids encoded (`cart%5F1`), stop the old servers before starting the new ones. The two versions file such a request under different names, so while both run, a repeat that reaches the old one would run again.
 
 ### Other routes
 
@@ -174,7 +180,7 @@ safe-retry answer_lost {"op":"3f9c1a7be210","path":"/store/carts/cart_…/line-i
 
 `GET /admin/safe-retry` counts the last 24 hours: `in_progress`, `committed`, `failed`, `outcome_unknown`, and `oldest_unknown_at`. An alert on `outcome_unknown` going up is a good start. To settle one by hand, find its line in the log, open that cart and compare.
 
-What's stored: the answer's status and body for `keepSeconds`, then only hashes, the cart's address and the outcome for `rememberSeconds`. A job clears old rows every hour. Answers hold what the cart holds, so an email or an address can be in there.
+What's stored: the answer's status and body for `keepSeconds`, then only hashes, the cart's address and the outcome for `rememberSeconds`. If nobody has asked how a lost request ended, its item changes (line item id, quantity before and after) stay until then too, so the answer is still right a month later. A job clears old rows every hour. Answers hold what the cart holds, so an email or an address can be in there.
 
 ### A repeated answer is an old answer
 
@@ -184,7 +190,7 @@ A repeat brings back the status and the body, not the cookies or other headers s
 
 ### Who is asking
 
-A key belongs to one caller on one address. The caller is the customer or user Medusa has signed in, whichever token or cookie they came with. If Medusa names nobody, it's the `Authorization` header. The publishable key counts too.
+A key belongs to one caller on one address. `cart_1` and `cart%5F1` are the same address, as they are for Medusa. The caller is the customer or user Medusa has signed in, whichever token or cookie they came with. If Medusa names nobody, it's the `Authorization` header. The publishable key counts too.
 
 A guest has none of that. When the address contains a cart id, the id tells guests apart. `POST /store/carts` has no id, so two guests who happened to send the same key would end up in the same cart, and a client that uses a fixed key like `create-cart` would do that to every guest for a day. So it isn't covered. If an answer gets lost there, you have a spare empty cart. The same goes for any route of your own that all guests share.
 
@@ -198,6 +204,6 @@ DATABASE_URL=postgres://… BASE=http://127.0.0.1:9000 ONLY=lineItem,crowd,hungU
 
 With the tutorial's checkout routes installed, add `session,payment` and set `AGENT_KEY`, `SIGNATURE_KEY` and `PROVIDER`. The last group, `slowBank`, needs a payment provider that takes a couple of seconds to answer.
 
-Thanks to [SinnerAir](https://github.com/medusajs/medusa/discussions/17796), who tested this on a separate Medusa instance and found that a `500` could still add the item twice.
+Thanks to [SinnerAir](https://github.com/medusajs/medusa/discussions/17796), who tested every release on a separate Medusa instance and found that a `500` could still add the item twice, that an update could bring an old mistake along, and that cleaning up could turn `committed` into `failed`.
 
 MIT

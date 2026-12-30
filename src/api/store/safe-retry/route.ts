@@ -11,7 +11,7 @@ export const GET = async (req: MedusaRequest, res: MedusaResponse) => {
     return res.status(400).json({ type: "invalid_request", code: "invalid_lookup", message: "Send the Idempotency-Key header and ?path= with the address of the request" })
   }
   const records = req.scope.resolve<SafeRetryService>(SAFE_RETRY_MODULE)
-  const operation = await records.look(recordId(req, path.split("?")[0], key), records.settings.leaseSeconds)
+  const operation = await records.look(await recordId(req, path.split("?")[0], key, (id) => records.has(id)), records.settings.leaseSeconds)
   res.set("Cache-Control", "no-store")
   if (!operation) {
     return res.status(404).json({ type: "not_found", code: "idempotency_key_unknown", message: "No request with this Idempotency-Key is on record. It never got here, or it was turned away before it ran" })

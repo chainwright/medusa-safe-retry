@@ -1,5 +1,6 @@
 import { EventEmitter } from "events"
-import { cartIn, safeRetry } from "../safe-retry"
+import { createHash } from "crypto"
+import { cartIn, plain, safeRetry } from "../safe-retry"
 import covered from "../../middlewares"
 
 type Row = { fingerprint: string; claim: string; status: number | null; content_type: string | null; body: string | null; outcome?: string | null; silent?: boolean }
@@ -14,6 +15,9 @@ const fakeRecords = () => {
     knows: undefined as string | undefined, // what the database says about an attempt that answered with an error
     expired: false,
     silent: false, // the first attempt has been quiet for longer than the lease
+    async has(id: string) {
+      return rows.has(id)
+    },
     async claim({ id, fingerprint }: { id: string; fingerprint: string }): Promise<any> {
       const row = rows.get(id)
       if (row && this.expired) {
@@ -342,6 +346,32 @@ describe("safeRetry", () => {
     expect(cartIn("/store/carts/cart%5F1/line-items")).toBe("cart_1")
     expect(cartIn("/store/carts/%E0%A4%A/line-items")).toBeUndefined()
     expect(cartIn("/store/payment-collections/pay_1/payment-sessions")).toBeUndefined()
+  })
+
+  it("writes an address one way, and keeps a slash inside an id apart from one between parts", () => {
+    expect(plain("/store/carts/cart%5F1/line-items/")).toBe("/store/carts/cart_1/line-items")
+    expect(plain("/store/carts/cart%5f1/line-items")).toBe("/store/carts/cart_1/line-items")
+    expect(plain("/store/carts/a%2Fb")).toBe("/store/carts/a%2Fb")
+    expect(plain("/store/carts/%E0%A4%A/line-items")).toBe("/store/carts/%E0%A4%A/line-items")
+  })
+
+  it("takes cart%5F1 and cart_1 for the same request", async () => {
+    const { call, runs } = setup()
+    await call({ a: 1 }, key, undefined, { url: "/store/x/cart%5F1" })
+    const repeat = await call({ a: 1 }, key, undefined, { url: "/store/x/cart_1" })
+
+    expect(runs()).toBe(1)
+    expect(repeat.headers["idempotent-replayed"]).toBe("true")
+  })
+
+  it("finds the row an older release left under the encoded address", async () => {
+    const { call, records, runs } = setup()
+    const old = createHash("sha256").update(JSON.stringify([["", "", ""], "/store/x/cart%5F1", "idp_123"])).digest("hex")
+    records.rows.set(old, { fingerprint: "someone else's", claim: "c", status: null, content_type: null, body: null })
+    const repeat = await call({ a: 1 }, key, undefined, { url: "/store/x/cart%5F1" })
+
+    expect(runs()).toBe(0)
+    expect(repeat.status).toBe(422)
   })
 
   it("leaves other methods alone", async () => {
